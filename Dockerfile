@@ -14,6 +14,10 @@ RUN npm install -g --omit=dev --no-audit --no-fund @opencode/browse@${BROWSE_VER
 # behind Traefik). Agents drive it by CDP on 9223, on the internal Docker network only (CDP has no authentication).
 FROM lscr.io/linuxserver/chromium:version-1aac4eaa
 
+# Default Chromium flags (same as the solverius/chromium service): CDP on 127.0.0.1:9222 is required by browser-admin,
+# chrome-devtools-mcp and the 9223 proxy. The service env can override it.
+ENV CHROME_CLI="--profile-directory=Default --remote-debugging-port=9222 --remote-allow-origins=* --renderer-process-limit=3 --hide-crash-restore-bubble --disable-features=Translate,MediaRouter,OptimizationHints"
+
 # Chromium with a window only listens on 127.0.0.1:9222 and rejects Host headers that are not an IP or localhost, so
 # containers calling it by service name got "Host header is specified and is not an IP address or localhost" (socat only
 # worked by IP, which changes on every deploy). The image's own nginx serves 9223: it sends Host 127.0.0.1:9222 and
