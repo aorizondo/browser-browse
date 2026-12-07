@@ -1,4 +1,4 @@
-# solverius-browser
+# browser-browse
 
 Navegador compartido de los agentes (y de las personas) en el VPS solverius: **una sola imagen** con Chromium + Selkies,
 el relay de OpenCode Browse y los tres MCP agregados en un único endpoint. GitHub Actions la construye y la publica en
