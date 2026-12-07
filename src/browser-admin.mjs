@@ -135,18 +135,24 @@ function frameScript(label) {
     "(() => {",
     `const ID = ${JSON.stringify(SIGNAL_ID)};`,
     `const LABEL = ${JSON.stringify(label)};`,
-    "const old = document.getElementById(ID);",
-    "if (old) old.remove();",
-    'const el = document.createElement("div");',
-    "el.id = ID;",
-    'el.setAttribute("aria-hidden", "true");',
-    'el.setAttribute("popover", "manual");',
-    `el.style.cssText = ${JSON.stringify(hostStyle)};`,
-    'const root = el.attachShadow({ mode: "closed" });',
-    `root.innerHTML = ${JSON.stringify(html)};`,
-    'root.querySelector(".pill").textContent = LABEL;',
-    "(document.body || document.documentElement).append(el);",
-    "try { el.showPopover && el.showPopover() } catch {}",
+    "const draw = () => {",
+    "  const old = document.getElementById(ID);",
+    "  if (old) old.remove();",
+    '  const el = document.createElement("div");',
+    "  el.id = ID;",
+    '  el.setAttribute("aria-hidden", "true");',
+    '  el.setAttribute("popover", "manual");',
+    `  el.style.cssText = ${JSON.stringify(hostStyle)};`,
+    '  const root = el.attachShadow({ mode: "closed" });',
+    `  root.innerHTML = ${JSON.stringify(html)};`,
+    '  root.querySelector(".pill").textContent = LABEL;',
+    "  (document.body || document.documentElement).append(el);",
+    "  try { el.showPopover && el.showPopover() } catch {}",
+    "};",
+    // Registrado con addScriptToEvaluateOnNewDocument corre al crearse el documento, antes de que haya <html>/<body>:
+    // se dibuja cuando el DOM esté listo (y no antes, o el parser lo dejaría fuera de <body>).
+    'if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", draw, { once: true });',
+    "else draw();",
     "return true;",
     "})()",
   ].join("\n")
@@ -191,6 +197,7 @@ async function startSignal(tab, { label, minutes } = {}) {
     await evaluate(c, found.sessionId, `delete document.documentElement.dataset.${SIGNAL_ATTR}`).catch(() => {})
     const source = frameScript(text)
     // El script queda registrado para que el marco vuelva a salir en cada navegación de esa pestaña.
+    await c.send("Page.enable", {}, found.sessionId).catch(() => {})
     let identifier = null
     try {
       ;({ identifier } = await c.send(
