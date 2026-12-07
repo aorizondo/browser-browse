@@ -1,0 +1,116 @@
+name: build
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  packages: write
+
+env:
+  IMAGE: ghcr.io/aorizondo/browser-browse
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Resolver etiquetas
+        id: v
+        run: |
+          sha=$(git rev-parse --short HEAD)
+          echo "tag=sha-$sha" >> "$GITHUB_OUTPUT"
+          echo "ref=$IMAGE:sha-$sha" >> "$GITHUB_OUTPUT"
+          echo "REF=$IMAGE:sha-$sha" >> "$GITHUB_ENV"
+          echo "Etiquetas: latest y sha-$sha"
+
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - uses: docker/setup-buildx-action@v3
+
+      - name: Construir y publicar (linux/amd64)
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          push: true
+          platforms: linux/amd64
+          tags: |
+            ${{ env.IMAGE }}:latest
+            ${{ env.IMAGE }}:${{ steps.v.outputs.tag }}
+          labels: |
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.revision=${{ github.sha }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Prueba rápida de las tres herramientas
+        run: |
+          docker run --rm --entrypoint browse "$REF" version
+          docker run --rm --entrypoint chrome-devtools-mcp "$REF" --version
+          docker run --rm --entrypoint supergateway "$REF" --config /etc/supergateway/servers.json --checkConfig
+
+      - name: Probar el gateway MCP con los tres servidores agregados
+        run: |
+          key=$(head -c 24 /dev/urandom | base64 | tr -dc 'a-zA-Z0-9')
+          docker run -d --name mcp -p 18000:18000 -e "SUPERGATEWAY_API_KEY=$key" "$REF"
+
+          fail() { docker logs mcp 2>&1 | tail -60; echo "FALLO: $*"; exit 1; }
+
+          code=000
+          for _ in $(seq 60); do
+            code=$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:18000/healthz || true)
+            [ "$code" = "200" ] && break
+            sleep 2
+          done
+          [ "$code" = "200" ] || fail "healthz responde HTTP $code"
+
+          h=(-H 'Content-Type: application/json' -H 'Accept: application/json, text/event-stream')
+          code=$(curl -s -o /dev/null -w '%{http_code}' -X POST "${h[@]}" http://127.0.0.1:18000/mcp \
+            -d '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}')
+          [ "$code" = "401" ] || fail "sin clave responde HTTP $code (se esperaba 401)"
+
+          auth=("${h[@]}" -H "Authorization: Bearer $key")
+          curl -sS -D headers.txt -o /dev/null -X POST "${auth[@]}" http://127.0.0.1:18000/mcp \
+            -d '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"smoke","version":"1"}}}'
+          sid=$(awk -F': ' 'tolower($1)=="mcp-session-id"{print $2}' headers.txt | tr -d '\r')
+          [ -n "$sid" ] || fail "initialize no devuelve mcp-session-id"
+
+          curl -sS -o /dev/null -X POST "${auth[@]}" -H "mcp-session-id: $sid" http://127.0.0.1:18000/mcp \
+            -d '{"jsonrpc":"2.0","method":"notifications/initialized"}'
+
+          # tools/list puede tardar: cada sesión arranca los tres servidores
+          ok=0
+          for _ in $(seq 15); do
+            curl -sS -X POST "${auth[@]}" -H "mcp-session-id: $sid" http://127.0.0.1:18000/mcp \
+              -d '{"jsonrpc":"2.0","id":2,"method":"tools/list"}' > tools.txt
+            sed -n 's/^data: //p' tools.txt > tools.json
+            [ -s tools.json ] || cp tools.txt tools.json
+            jq -r '.result.tools[]?.name' tools.json > names.txt 2>/dev/null || true
+            if grep -qx navigate names.txt && grep -qx browser_pair_code names.txt && grep -qx devtools_take_snapshot names.txt; then
+              ok=1; break
+            fi
+            sleep 4
+          done
+          if [ "$ok" != "1" ]; then
+            cat tools.txt
+            fail "faltan herramientas (navigate, browser_pair_code, devtools_take_snapshot)"
+          fi
+          echo "Herramientas expuestas: $(tr '\n' ' ' < names.txt)"
+
+          docker rm -f mcp
+
+      - name: Registro del contenedor
+        if: always()
+        run: docker logs mcp 2>&1 | tail -40 || true
+
+      - name: Limpiar
+        if: always()
+        run: docker rm -f mcp || true

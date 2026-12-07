@@ -1,7 +1,8 @@
 #!/usr/bin/env node
 // browser-admin: MCP (stdio) para administrar los perfiles del Chromium compartido y su emparejamiento con el relay de
 // OpenCode Browse que corre en este mismo contenedor (127.0.0.1:19988). Lo sirve supergateway por HTTP a Bifrost.
-// Herramientas: browser_profile_add, browser_profile_pair, browser_profiles_list, browser_pair_revoke, browser_relay_status.
+// Herramientas: browser_profile_add, browser_profile_pair, browser_profiles_list, browser_pair_code, browser_pair_revoke,
+// browser_relay_status.
 import { spawn, execFile } from "node:child_process"
 import { readFileSync, readdirSync, existsSync } from "node:fs"
 import { createInterface } from "node:readline"
@@ -98,9 +99,9 @@ async function evalInWorker(c, targetId, expression) {
 }
 
 // ---------- emparejamiento ----------
-function startPair() {
+function startPair(waitSeconds = PAIR_WAIT_S) {
   return new Promise((resolve, reject) => {
-    const p = spawn("browse", ["pair", "--wait-seconds", String(PAIR_WAIT_S)], { stdio: ["ignore", "pipe", "pipe"] })
+    const p = spawn("browse", ["pair", "--wait-seconds", String(waitSeconds)], { stdio: ["ignore", "pipe", "pipe"] })
     let out = ""
     const done = new Promise((r) => p.on("exit", (code) => r({ code, out })))
     const onData = (d) => {
@@ -156,6 +157,26 @@ async function pairProfile(name, { setName = true } = {}) {
     c.close()
   }
 }
+
+// Código para emparejar un navegador de fuera del contenedor: se devuelve en cuanto `browse pair` lo imprime y el
+// canje se espera en segundo plano. El relay tiene que ser alcanzable desde ese navegador (BROWSE_RELAY_PUBLIC_URL).
+let pendingPair = null
+async function pairCode(waitSeconds) {
+  const wait = Math.min(Math.max(Number(waitSeconds) || PAIR_WAIT_S, 30), 900)
+  if (pendingPair && Date.now() < pendingPair.expiresAt) {
+    return { code: pendingPair.code, expiresInSeconds: Math.round((pendingPair.expiresAt - Date.now()) / 1000), reused: true, relay: relayPublicUrl() }
+  }
+  const { code, done } = await startPair(wait)
+  const entry = { code, expiresAt: Date.now() + wait * 1000 }
+  pendingPair = entry
+  done.then((r) => {
+    if (pendingPair === entry) pendingPair = null
+    process.stderr.write(`browser-admin: pair ${code} ${r.code === 0 ? "canjeado" : `sin canjear (exit ${r.code})`}\n`)
+  })
+  return { code, expiresInSeconds: wait, relay: relayPublicUrl() }
+}
+const relayPublicUrl = () =>
+  process.env.BROWSE_RELAY_PUBLIC_URL || "sin publicar: el relay escucha en 127.0.0.1:19988 dentro del contenedor"
 
 async function relayBrowsers() {
   const r = await run("browse", ["status", "--json"])
@@ -245,6 +266,15 @@ const TOOLS = [
     inputSchema: { type: "object", properties: { browser: { type: "string" } }, required: ["browser"] },
   },
   {
+    name: "browser_pair_code",
+    description:
+      "Genera un código de emparejamiento (XXXX-XXXX) para conectar al relay un navegador de fuera de este contenedor y lo devuelve al momento, junto con la dirección del relay. El código caduca a los `waitSeconds` (240 por defecto); mientras siga vivo, se devuelve el mismo. Mételo en la extensión de browse de ese navegador.",
+    inputSchema: {
+      type: "object",
+      properties: { waitSeconds: { type: "number", description: "Validez del código en segundos (30-900, por defecto 240)" } },
+    },
+  },
+  {
     name: "browser_relay_status",
     description: "Estado del relay de browse de este contenedor (`browse status --json`).",
     inputSchema: { type: "object", properties: {} },
@@ -271,6 +301,8 @@ async function callTool(name, args = {}) {
       const r = await run("browse", ["pair", "--revoke", String(args.browser)])
       return { ok: r.code === 0, output: (r.stdout + r.stderr).trim() }
     }
+    case "browser_pair_code":
+      return pairCode(args.waitSeconds)
     case "browser_relay_status": {
       const r = await run("browse", ["status", "--json"])
       try {

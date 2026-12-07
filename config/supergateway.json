@@ -1,0 +1,29 @@
+{
+  "port": 18000,
+  "host": "0.0.0.0",
+  "healthEndpoint": "/healthz",
+  "mcpServers": {
+    "browser": {
+      "path": "/",
+      "outputTransport": "streamableHttp",
+      "stateful": true,
+      "sessionTimeout": 900000,
+      "mcpServers": {
+        "browse": {
+          "command": "/usr/local/bin/browse-env",
+          "args": ["browse", "mcp"]
+        },
+        "browser-admin": {
+          "command": "/usr/local/bin/browse-env",
+          "args": ["node", "/usr/local/lib/browser-admin/server.mjs"]
+        },
+        "devtools": {
+          "command": "/usr/local/bin/chrome-devtools-mcp",
+          "args": ["--browserUrl", "http://127.0.0.1:9222", "--no-usage-statistics", "--no-performance-crux"],
+          "env": { "CHROME_DEVTOOLS_MCP_NO_UPDATE_CHECKS": "1" },
+          "toolPrefix": "devtools_"
+        }
+      }
+    }
+  }
+}
