@@ -2,8 +2,9 @@
 // browser-admin: MCP (stdio) para administrar los perfiles del Chromium compartido y su emparejamiento con el relay de
 // OpenCode Browse que corre en este mismo contenedor (127.0.0.1:19988). Lo sirve supergateway por HTTP a Bifrost.
 // Herramientas: browser_profile_add, browser_profile_pair, browser_profiles_list, browser_pair_code, browser_pair_revoke,
-// browser_relay_status.
+// browser_relay_status, browser_signal_start, browser_signal_stop.
 import { spawn, execFile } from "node:child_process"
+import { randomUUID } from "node:crypto"
 import { readFileSync, readdirSync, existsSync } from "node:fs"
 import { createInterface } from "node:readline"
 
@@ -12,6 +13,14 @@ const CHROME_HOME = "/config"
 const USER_DATA = `${CHROME_HOME}/.config/chromium`
 const CDP = "http://127.0.0.1:9222"
 const PAIR_WAIT_S = 240
+// Señal de cortesía: marco por pestaña. El atributo es solo el testigo para casar el id de pestaña del relay con su
+// target de CDP; el marco en sí va en un mundo aislado para que la página no lo vea.
+const SIGNAL_ATTR = "agentSignal"
+const SIGNAL_ID = "opencode-browse-agent-signal"
+const SIGNAL_WORLD = "browser-admin-signal"
+const SIGNAL_DEFAULT_MIN = 15
+const SIGNAL_MAX_MIN = 120
+const SIGNAL_LABEL = "🤖 Agente trabajando en esta pestaña · para recuperarla pulsa el icono de OpenCode Browse"
 
 // ---------- utilidades ----------
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
@@ -87,15 +96,144 @@ async function extensionWorkers(c) {
   return targetInfos.filter((t) => t.type === "service_worker" && t.url.startsWith(`chrome-extension://${EXT_ID}/`))
 }
 
+async function evaluate(c, sessionId, expression) {
+  const r = await c.send("Runtime.evaluate", { expression, awaitPromise: true, returnByValue: true }, sessionId)
+  if (r.exceptionDetails) throw new Error(r.exceptionDetails.text || "error al evaluar")
+  return r.result?.value
+}
+
 async function evalInWorker(c, targetId, expression) {
   const { sessionId } = await c.send("Target.attachToTarget", { targetId, flatten: true })
   try {
-    const r = await c.send("Runtime.evaluate", { expression, awaitPromise: true, returnByValue: true }, sessionId)
-    if (r.exceptionDetails) throw new Error(r.exceptionDetails.text || "error al evaluar")
-    return r.result?.value
+    return await evaluate(c, sessionId, expression)
   } finally {
     await c.send("Target.detachFromTarget", { sessionId }).catch(() => {})
   }
+}
+
+// ---------- señal de cortesía (marco por pestaña) ----------
+// El agente dibuja un marco ámbar antes de actuar en una pestaña y lo quita al terminar. No bloquea nada: todo lleva
+// pointer-events:none, así que los clics de browse pasan de largo. El marco va en la capa superior (popover) para que
+// ninguna web lo tape, y en un shadow root cerrado para que la página no lo toque.
+const signals = new Map()
+const removeFrame = `document.getElementById(${JSON.stringify(SIGNAL_ID)})?.remove(); true`
+const hostStyle = [
+  "margin:0", "padding:0", "border:0", "background:transparent", "overflow:visible",
+  "position:fixed", "inset:0", "width:auto", "height:auto", "max-width:none", "max-height:none",
+  "z-index:2147483647", "pointer-events:none",
+].join(";")
+const frameCss = [
+  ":host{all:initial}",
+  ".frame,.pill{pointer-events:none!important}",
+  ".frame{position:fixed;inset:0;box-sizing:border-box;border:3px solid #f59e0b;border-radius:8px;box-shadow:inset 0 0 24px rgba(245,158,11,.35),0 0 12px rgba(245,158,11,.55)}",
+  ".pill{position:fixed;top:10px;left:50%;transform:translateX(-50%);max-width:90vw;padding:6px 12px;border-radius:999px;background:#1f1300;color:#fde68a;border:1px solid #f59e0b;box-shadow:0 2px 10px rgba(0,0,0,.35);font:500 13px/1.35 system-ui,-apple-system,'Segoe UI',sans-serif;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}",
+].join("")
+
+function frameScript(label) {
+  const html = `<style>${frameCss}</style><div class="frame"></div><div class="pill"></div>`
+  return [
+    "(() => {",
+    `const ID = ${JSON.stringify(SIGNAL_ID)};`,
+    `const LABEL = ${JSON.stringify(label)};`,
+    "const old = document.getElementById(ID);",
+    "if (old) old.remove();",
+    'const el = document.createElement("div");',
+    "el.id = ID;",
+    'el.setAttribute("aria-hidden", "true");',
+    'el.setAttribute("popover", "manual");',
+    `el.style.cssText = ${JSON.stringify(hostStyle)};`,
+    'const root = el.attachShadow({ mode: "closed" });',
+    `root.innerHTML = ${JSON.stringify(html)};`,
+    'root.querySelector(".pill").textContent = LABEL;',
+    "(document.body || document.documentElement).append(el);",
+    "try { el.showPopover && el.showPopover() } catch {}",
+    "return true;",
+    "})()",
+  ].join("\n")
+}
+
+// Pestaña del relay -> target de CDP: browse eval deja un testigo en el DOM (lo ve también el mundo principal) y se
+// busca la página que lo tiene. El testigo se borra en cuanto se encuentra.
+async function findSignalledPage(c, nonce) {
+  const { targetInfos } = await c.send("Target.getTargets")
+  for (const info of targetInfos) {
+    if (info.type !== "page") continue
+    let sessionId
+    try {
+      ;({ sessionId } = await c.send("Target.attachToTarget", { targetId: info.targetId, flatten: true }))
+    } catch {
+      continue
+    }
+    const value = await evaluate(c, sessionId, `document.documentElement.dataset.${SIGNAL_ATTR} || null`).catch(() => null)
+    if (value === nonce) return { targetId: info.targetId, sessionId }
+    await c.send("Target.detachFromTarget", { sessionId }).catch(() => {})
+  }
+  return null
+}
+
+async function startSignal(tab, { label, minutes } = {}) {
+  const key = String(tab)
+  const mins = Math.min(Math.max(Number(minutes) || SIGNAL_DEFAULT_MIN, 1), SIGNAL_MAX_MIN)
+  const text = String(label ?? "").trim().slice(0, 200) || SIGNAL_LABEL
+  if (signals.has(key)) await stopSignal(key) // repetir start renueva el plazo y cambia la etiqueta
+  let c
+  try {
+    c = await cdp()
+  } catch {
+    throw new Error("CDP no responde en 9222: no puedo dibujar el marco (¿está abierto Chromium?)")
+  }
+  try {
+    const nonce = randomUUID()
+    const r = await run("browse", ["eval", key, `document.documentElement.dataset.${SIGNAL_ATTR} = ${JSON.stringify(nonce)}; true`])
+    if (r.code !== 0) throw new Error(`browse eval no pudo marcar la pestaña ${key}: ${(r.stderr || r.stdout).trim().slice(0, 300)}`)
+    const found = await findSignalledPage(c, nonce)
+    if (!found) throw new Error(`No encuentro en CDP la pestaña ${key} (¿está cerrada?)`)
+    await evaluate(c, found.sessionId, `delete document.documentElement.dataset.${SIGNAL_ATTR}`).catch(() => {})
+    const source = frameScript(text)
+    // El script queda registrado para que el marco vuelva a salir en cada navegación de esa pestaña.
+    let identifier = null
+    try {
+      ;({ identifier } = await c.send(
+        "Page.addScriptToEvaluateOnNewDocument",
+        { source, worldName: SIGNAL_WORLD, runImmediately: true },
+        found.sessionId,
+      ))
+    } catch {
+      // Chromium antiguo o parámetro no soportado: se registra sin mundo/ejecución inmediata.
+      ;({ identifier } = await c.send("Page.addScriptToEvaluateOnNewDocument", { source }, found.sessionId).catch(() => ({})))
+    }
+    await evaluate(c, found.sessionId, source).catch(() => {}) // y también en la página de ahora
+    const timer = setTimeout(() => void stopSignal(key).catch(() => {}), mins * 60_000)
+    signals.set(key, { c, sessionId: found.sessionId, targetId: found.targetId, identifier, timer })
+    return { tab: key, target: found.targetId, on: true, expiresInMinutes: mins, label: text }
+  } catch (e) {
+    try {
+      c.close()
+    } catch {}
+    throw e
+  }
+}
+
+async function stopSignal(tab) {
+  const key = String(tab)
+  const entry = signals.get(key)
+  if (!entry) {
+    // Lo pudo dibujar otra sesión de MCP que ya no está: se intenta quitar igualmente (idempotente).
+    await run("browse", ["eval", key, removeFrame])
+    return { tab: key, on: false }
+  }
+  signals.delete(key)
+  clearTimeout(entry.timer)
+  try {
+    await evaluate(entry.c, entry.sessionId, removeFrame).catch(() => {})
+    if (entry.identifier)
+      await entry.c.send("Page.removeScriptToEvaluateOnNewDocument", { identifier: entry.identifier }, entry.sessionId).catch(() => {})
+  } finally {
+    try {
+      entry.c.close()
+    } catch {}
+  }
+  return { tab: key, on: false }
 }
 
 // ---------- emparejamiento ----------
@@ -279,7 +417,39 @@ const TOOLS = [
     description: "Estado del relay de browse de este contenedor (`browse status --json`).",
     inputSchema: { type: "object", properties: {} },
   },
+  {
+    name: "browser_signal_start",
+    description:
+      "Dibuja el marco de cortesía en una pestaña: borde ámbar alrededor de la ventana y una pastilla arriba con el aviso. Llámalo al empezar a trabajar en una pestaña. No bloquea nada (todo el marco es pointer-events:none) y se mantiene al navegar dentro de esa pestaña. Se quita solo al cumplirse `minutes`.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        tab: { type: ["string", "number"], description: "Id de pestaña de browse (el que devuelve navigate)" },
+        label: { type: "string", description: "Texto de la pastilla (por defecto, el aviso estándar)" },
+        minutes: { type: "number", description: `Minutos antes de quitarse solo (1-${SIGNAL_MAX_MIN}, por defecto ${SIGNAL_DEFAULT_MIN})` },
+      },
+      required: ["tab"],
+    },
+  },
+  {
+    name: "browser_signal_stop",
+    description:
+      "Quita el marco de cortesía de una pestaña (también el que haya puesto otra sesión). Llámalo al terminar en esa pestaña o antes de devolvérsela a la persona.",
+    inputSchema: {
+      type: "object",
+      properties: { tab: { type: ["string", "number"], description: "Id de pestaña de browse" } },
+      required: ["tab"],
+    },
+  },
 ]
+
+// Instrucciones del servidor: supergateway las antepone (## browser-admin) a las del resto de servidores agregados.
+const INSTRUCTIONS = [
+  "Señal de cortesía (no bloquea nada): antes de actuar en una pestaña (navigate, click, fill, type…), llama a",
+  "browser_signal_start {tab}; al terminar en esa pestaña, o antes de devolvérsela a la persona (handoff), llama a",
+  "browser_signal_stop {tab}. El marco se mantiene al navegar dentro de la pestaña, así que no lo repitas tras navegar.",
+  "Es solo una señal visual para la persona: no cancela ni frena tus llamadas, y sale en las capturas.",
+].join(" ")
 
 async function callTool(name, args = {}) {
   switch (name) {
@@ -311,6 +481,12 @@ async function callTool(name, args = {}) {
         return { output: (r.stdout + r.stderr).trim() }
       }
     }
+    case "browser_signal_start":
+      if (!args.tab) throw new Error("Falta el id de la pestaña")
+      return startSignal(args.tab, { label: args.label, minutes: args.minutes })
+    case "browser_signal_stop":
+      if (!args.tab) throw new Error("Falta el id de la pestaña")
+      return stopSignal(args.tab)
     default:
       throw new Error(`Herramienta desconocida: ${name}`)
   }
@@ -341,6 +517,7 @@ createInterface({ input: process.stdin }).on("line", async (line) => {
           protocolVersion: params?.protocolVersion ?? "2025-06-18",
           capabilities: { tools: {} },
           serverInfo: { name: "browser-admin", version: "1.0.0" },
+          instructions: INSTRUCTIONS,
         },
       })
     if (method === "ping") return reply({ jsonrpc: "2.0", id, result: {} })
@@ -358,3 +535,17 @@ createInterface({ input: process.stdin }).on("line", async (line) => {
     reply({ jsonrpc: "2.0", id, error: { code: -32603, message: String(e.message || e) } })
   }
 })
+
+// supergateway arranca un browser-admin por sesión de MCP: al cerrarse, se quitan los marcos que dejó puestos.
+let shuttingDown = false
+async function shutdown(reason) {
+  if (shuttingDown) return
+  shuttingDown = true
+  if (signals.size) process.stderr.write(`browser-admin: salida (${reason}); quito ${signals.size} marco(s)\n`)
+  await Promise.allSettled([...signals.keys()].map((tab) => Promise.race([stopSignal(tab).catch(() => {}), sleep(2500)])))
+  process.exit(0)
+}
+process.stdin.on("end", () => void shutdown("stdin end"))
+process.stdin.on("close", () => void shutdown("stdin close"))
+process.on("SIGTERM", () => void shutdown("SIGTERM"))
+process.on("SIGINT", () => void shutdown("SIGINT"))

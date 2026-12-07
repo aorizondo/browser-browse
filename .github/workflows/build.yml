@@ -107,10 +107,101 @@ jobs:
 
           docker rm -f mcp
 
+      - name: E2E del marco de cortesía (señalización)
+        continue-on-error: true
+        run: |
+          key=$(head -c 24 /dev/urandom | base64 | tr -dc 'a-zA-Z0-9')
+          docker rm -f mcp-e2e >/dev/null 2>&1 || true
+          docker run -d --name mcp-e2e -p 18001:18000 -e "SUPERGATEWAY_API_KEY=$key" "$REF"
+
+          H=(-H 'Content-Type: application/json' -H 'Accept: application/json, text/event-stream')
+          AUTH=("${H[@]}" -H "Authorization: Bearer $key")
+          MCP=http://127.0.0.1:18001/mcp
+          sid=""
+
+          fail() { echo "FAIL señal de cortesía: $*"; docker logs mcp-e2e 2>&1 | tail -40; docker rm -f mcp-e2e >/dev/null 2>&1 || true; exit 1; }
+
+          rpc() { # $1 = cuerpo JSON-RPC completo; imprime el JSON del evento
+            local extra=()
+            [ -n "$sid" ] && extra=(-H "mcp-session-id: $sid")
+            curl -sS -X POST "${AUTH[@]}" "${extra[@]}" "$MCP" -d "$1" | sed -n 's/^data: //p' | tail -1
+          }
+          call() { # call <herramienta> <argumentos-json>: devuelve el resultado como JSON
+            local body
+            body=$(rpc "{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"tools/call\",\"params\":{\"name\":\"$1\",\"arguments\":$2}}")
+            echo "$body" | jq -c 'if .result.structuredContent then .result.structuredContent
+              else (.result.content[0].text as $t | try ($t | fromjson) catch $t) end' 2>/dev/null || echo "$body"
+          }
+
+          code=000
+          for _ in $(seq 60); do
+            code=$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:18001/healthz || true)
+            [ "$code" = "200" ] && break
+            sleep 2
+          done
+          [ "$code" = "200" ] || fail "healthz responde HTTP $code"
+
+          curl -sS -D headers.txt -o init.txt -X POST "${AUTH[@]}" "$MCP" \
+            -d '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"e2e","version":"1"}}}'
+          sid=$(awk -F': ' 'tolower($1)=="mcp-session-id"{print $2}' headers.txt | tr -d '\r')
+          [ -n "$sid" ] || fail "initialize no devuelve mcp-session-id"
+          curl -sS -o /dev/null -X POST "${AUTH[@]}" -H "mcp-session-id: $sid" "$MCP" \
+            -d '{"jsonrpc":"2.0","method":"notifications/initialized"}'
+
+          # Las instructions de browser-admin tienen que llegar agregadas al cliente
+          sed -n 's/^data: //p' init.txt | tail -1 | jq -r '.result.instructions // ""' > instructions.txt
+          grep -q browser_signal_start instructions.txt || fail "las instructions no mencionan browser_signal_start"
+          grep -q browser_signal_stop instructions.txt || fail "las instructions no mencionan browser_signal_stop"
+          echo "OK instructions: el agente recibe la señal de cortesía"
+
+          echo "== emparejar el Chromium del contenedor (perfil Default)"
+          pair=$(call browser_profile_pair '{"name":"Default"}')
+          echo "$pair" | head -c 400; echo
+          [ "$(echo "$pair" | jq -r '.paired' 2>/dev/null)" = "true" ] || fail "no se pudo emparejar Default"
+
+          tab=""
+          for _ in $(seq 15); do
+            nav=$(call navigate '{"url":"https://example.com"}')
+            tab=$(echo "$nav" | jq -r '.tab // empty' 2>/dev/null || true)
+            [ -n "$tab" ] && break
+            echo "navigate todavía no da pestaña: $(echo "$nav" | head -c 200)"
+            sleep 4
+          done
+          [ -n "$tab" ] || fail "navigate no devuelve id de pestaña: $nav"
+          tabj=$(echo "$tab" | jq -R 'tonumber? // .')
+          echo "OK navigate: pestaña $tab"
+
+          has_frame() { # has_frame <true|false> <momento>
+            out=$(call eval "{\"tab\":$tabj,\"expression\":\"!!document.getElementById('opencode-browse-agent-signal')\"}")
+            got=$(echo "$out" | jq -r 'if .value == true then "true" else "false" end' 2>/dev/null || true)
+            [ "$got" = "$1" ] || fail "en $2 se esperaba marco=$1 y salió: $out"
+            echo "OK $2: marco=$got"
+          }
+
+          start=$(call browser_signal_start "{\"tab\":$tabj}")
+          echo "$start" | head -c 400; echo
+          [ "$(echo "$start" | jq -r '.on' 2>/dev/null)" = "true" ] || fail "browser_signal_start no devuelve on:true: $start"
+          has_frame true "tras browser_signal_start"
+
+          nav2=$(call navigate "{\"url\":\"https://example.org\",\"tab\":$tabj}")
+          echo "$nav2" | head -c 300
+          echo
+          has_frame true "tras navegar en la misma pestaña"
+
+          stop=$(call browser_signal_stop "{\"tab\":$tabj}")
+          echo "$stop" | head -c 300; echo
+          [ "$(echo "$stop" | jq -r '.on' 2>/dev/null)" = "false" ] || fail "browser_signal_stop no devuelve on:false: $stop"
+          has_frame false "tras browser_signal_stop"
+
+          echo "PASS señal de cortesía: marco dibujado, persistente al navegar y quitado"
+          docker rm -f mcp-e2e
+
       - name: Registro del contenedor
         if: always()
-        run: docker logs mcp 2>&1 | tail -40 || true
+        run: |
+          docker logs mcp 2>&1 | tail -40 || true
+          docker logs mcp-e2e 2>&1 | tail -40 || true
 
       - name: Limpiar
         if: always()
-        run: docker rm -f mcp || true
+        run: docker rm -f mcp mcp-e2e || true

@@ -38,6 +38,17 @@ Llegan por el mismo `/mcp`, con su nombre `browser_*`.
 | `browser_pair_code {waitSeconds?}` | Devuelve al momento un código de emparejamiento para un navegador de **fuera** del contenedor (caduca a los 240 s por defecto) y la dirección del relay (`BROWSE_RELAY_PUBLIC_URL`). Solo sirve si el relay es alcanzable desde ese navegador. |
 | `browser_pair_revoke {browser}` | Desempareja (no borra el perfil). Los desemparejados no se reabren al arrancar. |
 | `browser_relay_status` | `browse status --json`. |
+| `browser_signal_start {tab, label?, minutes?}` | Dibuja el marco de cortesía en una pestaña: borde ámbar y pastilla arriba del todo. Se mantiene al navegar dentro de esa pestaña y se quita solo a los `minutes` (15 por defecto, 120 máximo). No bloquea nada. |
+| `browser_signal_stop {tab}` | Quita el marco (también el de otra sesión de MCP, si quedó). |
+
+## Señal de cortesía
+
+`initialize` trae `instructions` (supergateway las agrega por servidor, bajo `## browser-admin`) pidiendo al agente que
+llame a `browser_signal_start {tab}` antes de actuar en una pestaña y a `browser_signal_stop {tab}` al terminar o antes
+de devolvérsela a la persona. El marco es solo una señal visual para quien mira el navegador: va en la capa superior
+(popover) con un shadow root cerrado y `pointer-events:none` en todo, así que no intercepta clics ni impide ninguna
+llamada del agente. El servidor recuerda el target de CDP de cada pestaña para que el marco se vuelva a dibujar en cada
+navegación (script registrado en un mundo aislado), y al cerrarse la sesión de MCP quita los marcos que dejó puestos.
 
 ## Construcción y publicación
 
@@ -47,6 +58,9 @@ y publica `ghcr.io/aorizondo/browser-browse:latest` y `:sha-<corto>`, con caché
 1. `browse version`, `chrome-devtools-mcp --version` y `supergateway --config /etc/supergateway/servers.json --checkConfig`.
 2. El contenedor completo con `SUPERGATEWAY_API_KEY`: `/healthz`, `initialize` + `tools/list` en `/mcp` (deben salir
    `navigate`, `browser_pair_code` y `devtools_take_snapshot`) y `401` sin clave.
+3. Un e2e de la señal de cortesía (por ahora informativo, `continue-on-error`): comprueba que las `instructions` llegan,
+   empareja el Chromium del contenedor, navega, dibuja el marco, verifica que sigue tras navegar y que se quita con
+   `browser_signal_stop`.
 
 Versiones (ARGs del `Dockerfile`): `@opencode/browse` 0.3.1, `supergateway` 4.4.0, `chrome-devtools-mcp` 1.15.0.
 
