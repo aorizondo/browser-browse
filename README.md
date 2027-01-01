@@ -1,95 +1,96 @@
 # browser-browse
 
-Navegador compartido de los agentes (y de las personas) en el VPS solverius: **una sola imagen** con Chromium + Selkies,
-el relay de OpenCode Browse y los tres MCP agregados en un único endpoint. GitHub Actions la construye y la publica en
-`ghcr.io/aorizondo/browser-browse`. En Easypanel corre como servicio `solverius/chromium`.
+Navegador compartido de los agentes (y de las personas): **una sola imagen** con Chromium + Selkies, el relay de OpenCode
+Browse y los tres MCP agregados en un único endpoint. **El relay y el MCP están siempre en marcha; el escritorio y Chromium
+solo mientras se usan.** GitHub Actions la construye, la prueba y la publica en `ghcr.io/aorizondo/browser-browse`. En
+Easypanel corre como servicio `solverius/chromium`, en yukikaze.
 
-- **Chromium con ventana** (`lscr.io/linuxserver/chromium`), emitido por **Selkies** en el puerto 3000, detrás de Traefik.
-  Una persona puede tomar el control para logins y 2FA. Con `CUSTOM_USER` y `PASSWORD` el acceso pide autenticación
-  básica en los dos puertos, también en el websocket del stream (`SELKIES_ALLOWED_ORIGINS` debe ser el origen público).
-- **CDP** en `9223`, solo en la red interna de Docker. Un nginx reescribe el Host hacia `127.0.0.1:9222`.
-  Dentro del contenedor, `chrome-devtools-mcp` se conecta directamente a `127.0.0.1:9222`.
-- **OpenCode Browse** ([anomalyco/browse](https://github.com/anomalyco/browse)) **dentro del mismo contenedor**:
-  - `browse serve`: el relay, en `127.0.0.1:19988`, que es la dirección por defecto de la extensión. Cualquier perfil lo
-    encuentra sin configurar nada. El enlace extensión↔relay no sale del contenedor.
-  - La extensión se instala por política (`ExtensionInstallForcelist`) en **todos** los perfiles.
-  - `browse-profiles`: al arrancar reabre los perfiles de agente emparejados. Chromium solo abre el principal, y la
-    extensión de un perfil solo está conectada mientras ese perfil tiene una ventana abierta.
-- **Un único MCP** en `http://<host>:18000/mcp` (Streamable HTTP, stateful, sesión de 15 min), servido por `supergateway`
-  con [`config/supergateway.json`](config/supergateway.json) y con clave `SUPERGATEWAY_API_KEY`
-  (Bifrost la envía como `Authorization: Bearer …`; `/healthz` no pide clave). Agrega los tres servidores:
-  - `browse mcp` → herramientas sin prefijo (`navigate`, `click`, `fill`, …).
-  - `src/browser-admin.mjs` → herramientas `browser_*` (perfiles y emparejamiento).
-  - `chrome-devtools-mcp` sobre CDP → herramientas con prefijo `devtools_` (`devtools_take_snapshot`, `devtools_click`, …).
-  - Si dos servidores ofrecen la misma herramienta gana el primero de la lista (browse); por eso `devtools_` lleva prefijo.
-- Estado persistente en el volumen `/config`: perfiles en `/config/.config/chromium` y estado del relay (token, claves de
-  emparejamiento) en `/config/browse`.
+| Pieza | Puerto | Siempre en marcha |
+|---|---|---|
+| `browser-power` ([`src/power.mjs`](src/power.mjs)): enciende, apaga y hace de puerta a las personas | 3000, público | sí |
+| MCP único (`supergateway`) | 18000 | sí |
+| Relay de [OpenCode Browse](https://github.com/anomalyco/browse) | 19988, local | sí |
+| CDP para otros contenedores, sin autenticación | 9223, red interna | sí; con el navegador apagado responde 503 |
+| Escritorio (Selkies) y Chromium: servicio s6 `svc-selkies` | 3010 y 9222, locales | **no** |
 
-## Herramientas de `browser_admin`
+## Encender y apagar
 
-Llegan por el mismo `/mcp`, con su nombre `browser_*`.
+| Cómo | Encender | Apagar |
+|---|---|---|
+| Agente | `browser_power_on {profiles?}` | `browser_power_off {force?}` |
+| Persona | la dirección de siempre muestra un botón y los perfiles | `/__power` |
+| Solo | nunca, salvo `BROWSER_START_ON_BOOT=true` | tras `BROWSER_IDLE_MINUTES` (15) sin uso; `0` = nunca |
+
+- Abre solo los perfiles pedidos; sin decir ninguno, el principal (`Default`).
+- No se apaga con una persona conectada ni con pestañas de agentes usadas en los últimos 5 minutos, salvo `force`. Una pestaña
+  del navegador de una persona que se queda abierta en el escritorio cuenta como persona conectada.
+- **Chromium se cierra por CDP antes de parar el escritorio**, también al redesplegar: matarlo perdía las cookies de los
+  últimos segundos. Lo hace el propio servicio ([`src/close-chromium.mjs`](src/close-chromium.mjs)).
+- Antes de encender con un Chromium de otra versión mayor se copian los perfiles, sin cachés, a `/config/backups` (se guardan las
+  3 últimas copias): el nuevo los migra y el viejo ya no los abriría. Para volver atrás hay que restaurar esa copia.
+
+## Herramientas de `browser-admin`
+
+Llegan por el mismo `/mcp`, junto a las de `browse` (sin prefijo) y las de `chrome-devtools-mcp` (`devtools_`).
 
 | Herramienta | Qué hace |
 |---|---|
-| `browser_profile_add {name}` | Crea el perfil `agent-<name>`, espera a que se instale la extensión, le pone el nombre y lo empareja. Después: `bf-browser` con `browser: "<name>"`. Cookies y storage aislados. |
-| `browser_profile_pair {name}` | Vuelve a emparejar un perfil existente (`Default` = el principal; además restablece su dirección de relay a local). |
-| `browser_profile_open {name}` | Abre un perfil y espera a que se conecte al relay. |
+| `browser_power_on {profiles?}` | Enciende y espera a que los perfiles se conecten al relay. |
+| `browser_power_off {force?}` | Apaga, si nadie lo usa. |
+| `browser_power_status` | Encendido o no, personas conectadas y minutos sin uso. |
+| `browser_profile_add {name}` | Crea el perfil `agent-<name>`, espera a que se instale la extensión, le pone el nombre y lo empareja. Cookies y storage aislados. |
+| `browser_profile_pair {name}` | Vuelve a emparejar un perfil existente (`Default` = el principal). |
+| `browser_profile_open {name}` | Abre un perfil más y espera a que se conecte. |
 | `browser_profiles_list` | Perfiles en disco, navegadores conectados y emparejados. |
-| `browser_pair_code {waitSeconds?}` | Devuelve al momento un código de emparejamiento para un navegador de **fuera** del contenedor (caduca a los 240 s por defecto) y la dirección del relay (`BROWSE_RELAY_PUBLIC_URL`). Solo sirve si el relay es alcanzable desde ese navegador. |
-| `browser_pair_revoke {browser}` | Desempareja (no borra el perfil). Los desemparejados no se reabren al arrancar. |
+| `browser_pair_code {waitSeconds?}` | Código para emparejar un navegador de **fuera** (abajo). |
+| `browser_pair_revoke {browser}` | Desempareja. No borra el perfil. |
 | `browser_relay_status` | `browse status --json`. |
-| `browser_signal_start {tab, label?, minutes?}` | Dibuja el marco de cortesía en una pestaña: borde ámbar y pastilla arriba del todo. Se mantiene al navegar dentro de esa pestaña y se quita solo a los `minutes` (15 por defecto, 120 máximo). No bloquea nada. |
-| `browser_signal_stop {tab}` | Quita el marco (también el de otra sesión de MCP, si quedó). |
+| `browser_signal_start {tab, label?, minutes?}` / `browser_signal_stop {tab}` | Marco de cortesía en una pestaña: solo una señal visual, no bloquea nada. |
 
-## Señal de cortesía
+Las que necesitan el navegador lo encienden solas, salvo las de `browse` y `devtools_`. El orden de los servidores en
+[`config/supergateway.json`](config/supergateway.json) decide quién gana si dos ofrecen la misma herramienta.
 
-`initialize` trae `instructions` (supergateway las agrega por servidor, bajo `## browser-admin`) pidiendo al agente que
-llame a `browser_signal_start {tab}` antes de actuar en una pestaña y a `browser_signal_stop {tab}` al terminar o antes
-de devolvérsela a la persona. El marco es solo una señal visual para quien mira el navegador: va en la capa superior
-(popover) con un shadow root cerrado y `pointer-events:none` en todo, así que no intercepta clics ni impide ninguna
-llamada del agente. El servidor recuerda el target de CDP de cada pestaña para que el marco se vuelva a dibujar en cada
-navegación (script registrado en un mundo aislado), y al cerrarse la sesión de MCP quita los marcos que dejó puestos.
+## Emparejar un navegador de fuera
 
-## Construcción y publicación
+El relay admite varios navegadores a la vez, también con el de este contenedor apagado. El enlace de la extensión es `ws://`, **sin
+cifrar**, así que no se publica: se llega por un túnel.
 
-`.github/workflows/build.yml`: en cada push a `main`, en tags `v*` y a mano (`workflow_dispatch`). Construye `linux/amd64`
-y publica `ghcr.io/aorizondo/browser-browse:latest` y `:sha-<corto>`, con caché de GitHub Actions. Después prueba:
+1. `BROWSE_RELAY_REMOTE=true` en el servicio: el relay escucha también en la red interna de Docker (solo el enlace de la
+   extensión; su API sigue siendo local).
+2. En el otro equipo, un túnel que deje el relay en su `127.0.0.1:19988`, que es donde la extensión lo busca. Por ejemplo, con
+   wstunnel: `wstunnel client -L tcp://127.0.0.1:19988:solverius_chromium:19988 wss://<servidor>`.
+3. La extensión [OpenCode Browse](https://opencode.ai/browse) en ese navegador, y el código de `browser_pair_code`.
 
-1. `browse version`, `chrome-devtools-mcp --version` y `supergateway --config /etc/supergateway/servers.json --checkConfig`.
-2. El contenedor completo con `SUPERGATEWAY_API_KEY`: `/healthz`, `initialize` + `tools/list` en `/mcp` (deben salir
-   `navigate`, `browser_pair_code` y `devtools_take_snapshot`) y `401` sin clave.
-3. Un e2e de la señal de cortesía (por ahora informativo, `continue-on-error`): comprueba que las `instructions` llegan,
-   empareja el Chromium del contenedor, navega, dibuja el marco, verifica que sigue tras navegar y que se quita con
-   `browser_signal_stop`.
+Quien tenga la clave del MCP podrá abrir pestañas con las sesiones de ese navegador: mejor un perfil aparte que el personal.
 
-Versiones (ARGs del `Dockerfile`): `@opencode/browse` 0.3.1, `supergateway` 4.4.0, `chrome-devtools-mcp` 1.15.0.
+## Variables del servicio
 
-## Despliegue (Easypanel, origen imagen)
+| Variable | Para qué |
+|---|---|
+| `CUSTOM_USER`, `PASSWORD` | Contraseña del puerto 3000. Sin `PASSWORD` queda abierto a quien llegue. |
+| `SUPERGATEWAY_API_KEY` | Clave del MCP (`Authorization: Bearer …`). |
+| `BROWSER_IDLE_MINUTES`, `BROWSER_START_ON_BOOT`, `BROWSE_RELAY_REMOTE` | Arriba. |
+| `CHROME_CLI` | Opciones de Chromium. Tiene que llevar `--remote-debugging-port=9222`. |
+| `SELKIES_*` | Calidad del escritorio: `SELKIES_ENCODER`, `SELKIES_FRAMERATE`, `SELKIES_VIDEO_CRF`… ([documentación](https://docs.selkies.io)). |
 
-1. Servicio App con origen **imagen** `ghcr.io/aorizondo/browser-browse:latest`. El paquete es privado: en Easypanel
-   hay que dar credenciales de registro de `ghcr.io` (usuario de GitHub y un token con `read:packages`).
-2. Puerto 3000 detrás de Traefik (Selkies). El 18000 solo se usa en la red interna de Docker y el 9223 también.
-3. Variables de entorno del servicio:
-   - `CHROME_CLI` (incluye `--remote-debugging-port=9222`).
-   - `CUSTOM_USER` y `PASSWORD`: autenticación básica de Selkies (también protege el websocket). Sin ellas el navegador
-     queda abierto a quien alcance el puerto 3000.
-   - `SELKIES_ALLOWED_ORIGINS`: el origen público (por ejemplo `https://chromium.solverius.cloud`).
-   - `SUPERGATEWAY_API_KEY`: clave del MCP; Bifrost la envía como `Authorization: Bearer …`.
-4. Recursos: 1,5 CPU y 1792 MB.
+El volumen `/config` guarda los perfiles (`.config/chromium`), el estado y los emparejamientos del relay (`browse`) y las copias
+(`backups`).
 
-Bifrost (solverius): un solo cliente MCP HTTP `browser` → `http://solverius-chromium:18000/mcp`, con auth por cabecera,
-sesión fija y los virtual keys `antonio` y `opencode2`. El antiguo cliente `browser_admin` (puerto 18001) ya no existe:
-sus herramientas `browser_*` llegan por ese mismo `/mcp`. Hay que borrarlo y, si hace falta, recrear `browser` con la
-misma URL.
-En Bifrost `connection_string` no se puede cambiar: para cambiar la URL hay que borrar el cliente y crearlo de nuevo con el
-mismo `name`/`endpoint_slug`.
+## Construcción, pruebas y despliegue
+
+`.github/workflows/build.yml` construye `linux/amd64`, publica `:latest` y `:sha-<corto>` y después comprueba el MCP y el marco
+de cortesía. La prueba completa, [`test/e2e.mjs`](test/e2e.mjs), se pasa a mano antes de subir:
+`docker build -t browser-browse:test . && node test/e2e.mjs`.
+
+En Easypanel: servicio App con origen **imagen** `ghcr.io/aorizondo/browser-browse:sha-<corto>` (el paquete es público), dominio al
+puerto 3000 y otro al 18000, 1,5 CPU y 1792 MB.
+
+La base `linuxserver/chromium` y Selkies van fijados en el `Dockerfile`; Selkies se sustituye por el 2.3.2 porque la base trae
+el 2.3.1, con un aviso de seguridad.
 
 ## Historia
 
-- 2026-12-07: una sola imagen (GHCR, GitHub Actions) y un solo MCP en 18000 con los tres servidores agregados
-  (`browse`, `browser_admin`, `chrome-devtools`). Desaparecen el segundo supergateway (18001) y el Dockerfile inline de
-  Easypanel.
-- 2026-11-28: el relay deja de ser el servicio aparte `solverius/browse-relay` y pasa a este contenedor. El servicio viejo
-  quedó **parado, sin borrar**. Para volver atrás: restaurar el Dockerfile anterior, arrancar browse-relay, volver a crear
-  el cliente `browser` de Bifrost apuntando a `http://solverius-browse-relay:8000/mcp` y volver a emparejar el perfil
-  principal con ese relay.
+- 2027-01-01: el navegador se enciende y se apaga; relay y MCP siempre en marcha. Base nueva con Selkies 2.x, sin nginx ni
+  labwc: el puerto 9223 y el 3000 son de `browser-power`.
+- 2026-12-07: una sola imagen (GHCR, GitHub Actions) y un solo MCP en 18000 con los tres servidores agregados.
+- 2026-11-28: el relay deja de ser el servicio aparte `solverius/browse-relay` y pasa a este contenedor.

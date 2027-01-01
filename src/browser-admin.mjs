@@ -1,11 +1,13 @@
 #!/usr/bin/env node
 // browser-admin: MCP (stdio) para administrar los perfiles del Chromium compartido y su emparejamiento con el relay de
 // OpenCode Browse que corre en este mismo contenedor (127.0.0.1:19988). Lo sirve supergateway por HTTP a Bifrost.
-// Herramientas: browser_profile_add, browser_profile_pair, browser_profiles_list, browser_pair_code, browser_pair_revoke,
+// El navegador puede estar apagado: browser-power (power.mjs) lo enciende y apaga, y aquí se le pide por su socket.
+// Herramientas: browser_power_on, browser_power_off, browser_power_status, browser_profile_add, browser_profile_pair, browser_profiles_list, browser_pair_code, browser_pair_revoke,
 // browser_relay_status, browser_signal_start, browser_signal_stop.
 import { spawn, execFile } from "node:child_process"
 import { randomUUID } from "node:crypto"
 import { readFileSync, readdirSync, existsSync } from "node:fs"
+import { request as httpRequest } from "node:http"
 import { createInterface } from "node:readline"
 
 const EXT_ID = "mfnicocicmmlkpjnaffgihfjhdgjkdjg"
@@ -32,7 +34,56 @@ const run = (cmd, args, opts = {}) =>
   })
 const slug = (name) =>
   String(name).normalize("NFKD").replace(/[^\w-]+/g, "-").replace(/^-+|-+$/g, "").toLowerCase().slice(0, 40)
-const profileDir = (name) => (name === "Default" ? "Default" : `agent-${slug(name)}`)
+// Un perfil se nombra como se creó ("ghl-agente") o por su carpeta ("Profile 1").
+const hasProfile = (dir) => existsSync(`${USER_DATA}/${dir}/Preferences`)
+const profileDir = (name) => {
+  if (name === "Default") return "Default"
+  const own = `agent-${slug(name)}`
+  return !hasProfile(own) && /^[\w][\w .-]*$/.test(name) && hasProfile(name) ? name : own
+}
+
+// ---------- encendido ----------
+const power = (method, path, body) =>
+  new Promise((resolve, reject) => {
+    const req = httpRequest({ socketPath: "/run/browser-power/sock", method, path }, async (res) => {
+      try {
+        let text = ""
+        for await (const chunk of res) text += chunk
+        const value = JSON.parse(text || "{}")
+        res.statusCode === 200 ? resolve(value) : reject(new Error(value.error || `browser-power respondió ${res.statusCode}`))
+      } catch (e) {
+        reject(new Error(`browser-power se cortó: ${e.message}`))
+      }
+    })
+    req.on("error", (e) => reject(new Error(`browser-power no responde: ${e.message}`)))
+    req.end(body ? JSON.stringify(body) : undefined)
+  })
+/** Enciende si hace falta. Dice si acaba de arrancar con `dir`, que entonces ya tiene ventana. */
+const ensureOn = async (dir = "Default") => !(await power("POST", "/on", { profile: dir })).alreadyOn
+
+async function powerOn(names) {
+  const wanted = [...new Set((Array.isArray(names) && names.length ? names : ["Default"]).map(String))]
+  const dirs = wanted.map(profileDir)
+  const missing = wanted.filter((_, i) => dirs[i] !== "Default" && !hasProfile(dirs[i]))
+  if (missing.length)
+    throw new Error(`No existe el perfil ${missing.join(", ")}. Hay: ${listProfiles().map((p) => p.dir.replace(/^agent-/, "")).join(", ")}. Créalo con browser_profile_add`)
+  const before = (await relayBrowsers()).filter((b) => b.connected).length
+  const fresh = await ensureOn(dirs[0])
+  for (const dir of fresh ? dirs.slice(1) : dirs) openInProfile(dir, "about:blank")
+  // Encendido de cero se espera a todos; si ya lo estaba, algunos podían estar conectados.
+  const target = fresh ? wanted.length : Math.max(before, 1)
+  let connected = []
+  for (let i = 0; i < 40; i++) {
+    connected = (await relayBrowsers()).filter((b) => b.connected)
+    if (connected.length >= target) break
+    await sleep(500)
+  }
+  return {
+    ...(await power("GET", "/status")),
+    browsers: connected.map((b) => b.id),
+    ...(connected.length < target ? { note: "Algún perfil no se conectó al relay: si nunca se emparejó, usa browser_profile_pair" } : {}),
+  }
+}
 
 function chromeEnv() {
   // El entorno gráfico (Wayland) del Chromium en marcha: se reutiliza para que el segundo proceso le pase la orden.
@@ -263,15 +314,26 @@ function startPair(waitSeconds = PAIR_WAIT_S) {
 
 async function pairProfile(name, { setName = true } = {}) {
   const dir = profileDir(name)
+  await ensureOn(hasProfile(dir) ? dir : "Default")
   const c = await cdp()
   try {
     const workers = await extensionWorkers(c)
     const before = new Set(workers.map((t) => t.browserContextId))
     if (dir === "Default") {
-      // El perfil principal pudo quedar apuntando a un relay remoto: se vuelve al de este contenedor (127.0.0.1).
       const { defaultBrowserContextId } = await c.send("Target.getBrowserContexts")
-      const main = workers.find((t) => t.browserContextId === defaultBrowserContextId)
-      if (main) await evalInWorker(c, main.targetId, `chrome.storage.local.remove("agentRelayAddress").then(() => true)`)
+      const find = async () => (await extensionWorkers(c)).find((t) => !defaultBrowserContextId || t.browserContextId === defaultBrowserContextId)
+      let main = await find()
+      // Volumen recién creado: la extensión aún se está instalando, y un código abierto antes no se canjea. Si ya estaba,
+      // su service worker puede estar dormido: entonces basta con esperar un poco.
+      if (!main) {
+        for (let i = 0; i < 30 && !main; i++) {
+          await sleep(1000)
+          main = await find()
+        }
+        await sleep(5000)
+      }
+      // El perfil principal pudo quedar apuntando a un relay remoto: se vuelve al de este contenedor (127.0.0.1).
+      if (main) await evalInWorker(c, main.targetId, `chrome.storage.local.remove("agentRelayAddress").then(() => true)`).catch(() => {})
     }
     // Perfil nuevo: se abre primero y se espera a que Chrome instale la extensión (política) y arranque su service
     // worker; si el enlace con el código se abre antes, la extensión aún no existe y el código no se canjea.
@@ -332,16 +394,10 @@ async function relayBrowsers() {
   }
 }
 
-async function pairedNames() {
-  // `browse pair --list`: una línea "<id>  <nombre>" por navegador, seguida de líneas sangradas con detalles.
-  const r = await run("browse", ["pair", "--list"])
-  return r.stdout.split("\n").filter((l) => l && !/^\s/.test(l)).map((l) => l.trim().split(/\s{2,}/).pop())
-}
-
 async function openProfile(name, { wait = true } = {}) {
   const dir = profileDir(name)
-  if (!existsSync(`${USER_DATA}/${dir}/Preferences`)) throw new Error(`No existe el perfil ${dir}; créalo con browser_profile_add`)
-  openInProfile(dir, "about:blank")
+  if (!hasProfile(dir)) throw new Error(`No existe el perfil ${dir}; créalo con browser_profile_add`)
+  if (!(await ensureOn(dir))) openInProfile(dir, "about:blank")
   if (!wait) return { profileDirectory: dir }
   for (let i = 0; i < 60; i++) {
     await sleep(1000)
@@ -349,21 +405,6 @@ async function openProfile(name, { wait = true } = {}) {
     if (b?.connected) return { profileDirectory: dir, browser: b.id, connected: true }
   }
   return { profileDirectory: dir, connected: false, note: "Se abrió pero no se conectó al relay en 60 s; prueba browser_profile_pair" }
-}
-
-async function openAllPaired() {
-  // Al arrancar el contenedor Chromium solo abre el perfil principal: se reabren los perfiles de agente emparejados.
-  for (let i = 0; i < 120 && !chromeEnv(); i++) await sleep(2000)
-  await sleep(10000)
-  for (const name of await pairedNames()) {
-    const dir = profileDir(name)
-    if (dir !== "Default" && existsSync(`${USER_DATA}/${dir}/Preferences`)) {
-      try {
-        openInProfile(dir, "about:blank")
-        await sleep(3000)
-      } catch {}
-    }
-  }
 }
 
 function listProfiles() {
@@ -378,6 +419,28 @@ function listProfiles() {
 
 // ---------- herramientas ----------
 const TOOLS = [
+  {
+    name: "browser_power_on",
+    description:
+      "Enciende el navegador (escritorio y Chromium), que está apagado cuando nadie lo usa, y espera a que se conecte al relay. Tarda unos segundos. Abre solo los perfiles pedidos; si ya estaba encendido, abre los que falten. Devuelve los ids para el parámetro `browser`.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        profiles: { type: "array", items: { type: "string" }, description: "Perfiles que abrir, por nombre (browser_profiles_list). Por defecto, el principal ('Default')" },
+      },
+    },
+  },
+  {
+    name: "browser_power_off",
+    description:
+      "Apaga el navegador para liberar memoria; los perfiles y sus sesiones se conservan. No lo apaga si hay una persona conectada o pestañas de agentes usadas en los últimos 5 minutos: cierra antes las tuyas. El navegador es compartido: no uses `force` salvo que la persona lo pida.",
+    inputSchema: { type: "object", properties: { force: { type: "boolean", description: "Apagarlo aunque esté en uso" } } },
+  },
+  {
+    name: "browser_power_status",
+    description: "Dice si el navegador está encendido, si hay personas conectadas y cuánto lleva sin uso.",
+    inputSchema: { type: "object", properties: {} },
+  },
   {
     name: "browser_profile_add",
     description:
@@ -397,7 +460,7 @@ const TOOLS = [
   {
     name: "browser_profile_open",
     description:
-      "Abre un perfil existente (su extensión solo está conectada al relay mientras el perfil tiene una ventana abierta) y espera a que aparezca en bf-browser. Los perfiles emparejados se reabren solos al reiniciar el contenedor.",
+      "Abre un perfil existente (su extensión solo está conectada al relay mientras el perfil tiene una ventana abierta) y espera a que aparezca en bf-browser. Enciende el navegador si está apagado.",
     inputSchema: { type: "object", properties: { name: { type: "string" } }, required: ["name"] },
   },
   {
@@ -452,6 +515,9 @@ const TOOLS = [
 
 // Instrucciones del servidor: supergateway las antepone (## browser-admin) a las del resto de servidores agregados.
 const INSTRUCTIONS = [
+  "El navegador de este servidor está apagado mientras nadie lo usa. Antes de navegar, llama a browser_power_on (con",
+  "`profiles` si necesitas un perfil concreto); al terminar, cierra tus pestañas y llama a browser_power_off. Si se te",
+  "olvida, se apaga solo. Un navegador de fuera emparejado con el relay no necesita encenderse.\n",
   "Señal de cortesía (no bloquea nada): antes de actuar en una pestaña (navigate, click, fill, type…), llama a",
   "browser_signal_start {tab}; al terminar en esa pestaña, o antes de devolvérsela a la persona (handoff), llama a",
   "browser_signal_stop {tab}. El marco se mantiene al navegar dentro de la pestaña, así que no lo repitas tras navegar.",
@@ -460,6 +526,12 @@ const INSTRUCTIONS = [
 
 async function callTool(name, args = {}) {
   switch (name) {
+    case "browser_power_on":
+      return powerOn(args.profiles)
+    case "browser_power_off":
+      return power("POST", "/off", { force: args.force === true })
+    case "browser_power_status":
+      return power("GET", "/status")
     case "browser_profile_add": {
       if (!args.name || !slug(args.name)) throw new Error("Falta un nombre válido")
       if (args.name === "Default") throw new Error("Para el perfil principal usa browser_profile_pair")
@@ -499,11 +571,6 @@ async function callTool(name, args = {}) {
   }
 }
 
-if (process.argv.includes("--open-all")) {
-  await openAllPaired()
-  process.exit(0)
-}
-
 // ---------- MCP stdio (JSON-RPC por líneas) ----------
 const reply = (msg) => process.stdout.write(JSON.stringify(msg) + "\n")
 createInterface({ input: process.stdin }).on("line", async (line) => {
@@ -523,7 +590,7 @@ createInterface({ input: process.stdin }).on("line", async (line) => {
         result: {
           protocolVersion: params?.protocolVersion ?? "2025-06-18",
           capabilities: { tools: {} },
-          serverInfo: { name: "browser-admin", version: "1.0.0" },
+          serverInfo: { name: "browser-admin", version: "2.0.0" },
           instructions: INSTRUCTIONS,
         },
       })

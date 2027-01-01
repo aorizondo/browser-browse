@@ -10,92 +10,45 @@ RUN npm install -g --omit=dev --no-audit --no-fund @opencode/browse@${BROWSE_VER
   && cp -L "$(find /usr/local/lib/node_modules/@opencode -path '*browse-linux-x64/bin/browse' | head -1)" /opt/browse/browse \
   && /opt/browse/browse version
 
-# Shared browser for agents and people: Chromium with a window (not headless), streamed by Selkies over HTTPS (port 3000,
-# behind Traefik). Agents drive it by CDP on 9223, on the internal Docker network only (CDP has no authentication).
-FROM lscr.io/linuxserver/chromium:version-1aac4eaa
+# Navegador compartido de agentes y personas: Chromium con ventana, emitido por Selkies. El escritorio y Chromium solo
+# corren mientras se usan; el relay, los MCP y browser-power están siempre.
+FROM lscr.io/linuxserver/chromium:fc9708db-ls71
 
-# Default Chromium flags (same as the solverius/chromium service): CDP on 127.0.0.1:9222 is required by browser-admin,
-# chrome-devtools-mcp and the 9223 proxy. The service env can override it.
-ENV CHROME_CLI="--profile-directory=Default --remote-debugging-port=9222 --remote-allow-origins=* --renderer-process-limit=3 --hide-crash-restore-bubble --disable-features=Translate,MediaRouter,OptimizationHints"
+# La base trae Selkies 2.3.1; 2.3.2 corrige GHSA-jw9g-cp92-g9m6. Quitar cuando la base ya la incluya.
+ARG SELKIES_RELEASE=2.3.2
+ARG SELKIES_SHA256=781328904f983c90be4971f82d9f4202e6507c5ebc0115eda7a7620a5ef35ae1
+RUN curl -fsSL -o /tmp/selkies.tar.gz "https://github.com/selkies-project/selkies/releases/download/${SELKIES_RELEASE}/selkies-${SELKIES_RELEASE}-x86_64-linux-gnu.tar.gz" \
+  && echo "${SELKIES_SHA256}  /tmp/selkies.tar.gz" | sha256sum -c - \
+  && rm -rf /opt/selkies && mkdir /opt/selkies && tar -xzf /tmp/selkies.tar.gz -C /opt/selkies --strip-components=1 && rm /tmp/selkies.tar.gz \
+  && preload=/opt/selkies/lib/selkies/preload \
+  && cp "$preload"/selkies_*_interposer*.so /usr/lib/ && cp "$preload"/libudev.so.1.0.0-fake* /opt/lib/ \
+  && selkies --version | grep -F "${SELKIES_RELEASE}"
 
-# Chromium with a window only listens on 127.0.0.1:9222 and rejects Host headers that are not an IP or localhost, so
-# containers calling it by service name got "Host header is specified and is not an IP address or localhost" (socat only
-# worked by IP, which changes on every deploy). The image's own nginx serves 9223: it sends Host 127.0.0.1:9222 and
-# rewrites the ws:// URLs in /json back to the host the client used.
-COPY <<'EOF' /etc/nginx/conf.d/cdp.conf
-map $http_upgrade $cdp_connection_upgrade {
-  default upgrade;
-  ''      close;
-}
-server {
-  listen 9223;
-  access_log off;
-  location / {
-    proxy_pass http://127.0.0.1:9222;
-    proxy_http_version 1.1;
-    proxy_set_header Host 127.0.0.1:9222;
-    proxy_set_header Upgrade $http_upgrade;
-    proxy_set_header Connection $cdp_connection_upgrade;
-    proxy_set_header Accept-Encoding "";
-    proxy_read_timeout 1d;
-    proxy_send_timeout 1d;
-    sub_filter_types application/json;
-    sub_filter_once off;
-    sub_filter "127.0.0.1:9222" "$http_host";
-  }
-}
-EOF
-
-# Singleton* files carry the old container's hostname and, after a redeploy, make Chromium refuse the profile
-# ("in use by another computer"), which looked like the browser hanging or restarting.
-COPY --chmod=755 <<'EOF' /custom-cont-init.d/10-chromium-singleton
-#!/bin/sh
-rm -f /config/.config/chromium/Singleton*
-# Sockets Wayland viejos en /config/.XDG (volumen): si sobreviven a un redespliegue, el compositor nuevo arranca en
-# wayland-2/3 mientras labwc y Selkies esperan wayland-0/1, y la pantalla sale negra (2026-11-25).
-rm -f /config/.XDG/wayland-*
-# menu.xml is only copied when missing, so an existing profile volume would keep the old menu
-mkdir -p /config/.config/labwc
-cp /defaults/menu_wayland.xml /config/.config/labwc/menu.xml
-chown -R abc:abc /config/.config/labwc
-EOF
-
-# Reopening Chromium from the menu must keep CDP: the stock entry starts it without $CHROME_CLI, and labwc does not
-# expand variables in Execute.
-COPY --chmod=755 <<'EOF' /usr/local/bin/chromium-cdp
-#!/bin/sh
-exec /usr/bin/wrapped-chromium --enable-features=UseOzonePlatform --ozone-platform=wayland $CHROME_CLI "$@"
-EOF
-
-# Right-click on the desktop: Chromium, the window list (to restore minimized windows: there is no taskbar) and a terminal.
-COPY <<'EOF' /defaults/menu_wayland.xml
-<?xml version="1.0" encoding="utf-8"?>
-<openbox_menu xmlns="http://openbox.org/3.4/menu">
-<menu id="root-menu" label="MENU">
-<item label="Chromium" icon="/usr/share/icons/hicolor/48x48/apps/chromium.png"><action name="Execute"><command>/usr/local/bin/chromium-cdp</command></action></item>
-<menu id="client-list-combined-menu" />
-<item label="Terminal" icon="/usr/share/icons/hicolor/48x48/apps/foot.png"><action name="Execute"><command>/usr/bin/foot</command></action></item>
-</menu>
-</openbox_menu>
-EOF
-
+# CHROME_CLI: CDP en 127.0.0.1:9222, que usan browser-admin, chrome-devtools-mcp y el 9223. El perfil lo pone
+# chromium-session. Selkies escucha solo en local: el puerto público 3000 es de browser-power.
+ENV CHROME_CLI="--remote-debugging-port=9222 --renderer-process-limit=3 --hide-crash-restore-bubble --disable-features=Translate,MediaRouter,OptimizationHints" \
+  S6_SERVICES_GRACETIME=9000 \
+  CUSTOM_PORT=3010 \
+  CUSTOM_HTTPS_PORT=3011 \
+  SELKIES_ADDR=127.0.0.1 \
+  START_DOCKER=false \
+  NO_GAMEPAD=true \
+  NO_WEBCAM=true \
+  BROWSER_IDLE_MINUTES=15 \
+  BROWSER_START_ON_BOOT=false \
+  BROWSE_RELAY_REMOTE=false
 
 # OpenCode Browse (anomalyco/browse): la extensión se instala sola por política en TODOS los perfiles y se empareja
 # con el relay que corre en este mismo contenedor (127.0.0.1:19988, la dirección por defecto de la extensión), así que
 # cualquier perfil nuevo lo encuentra sin configurar nada. Una persona puede tomar el control desde Selkies (login/2FA).
+# DeveloperToolsAvailability: sin él, Chromium no deja que browser-admin ponga nombre por CDP a una extensión de política.
 COPY <<'JSON' /etc/chromium/policies/managed/browse.json
 {
-  "ExtensionInstallForcelist": ["mfnicocicmmlkpjnaffgihfjhdgjkdjg;https://clients2.google.com/service/update2/crx"]
+  "ExtensionInstallForcelist": ["mfnicocicmmlkpjnaffgihfjhdgjkdjg;https://clients2.google.com/service/update2/crx"],
+  "DeveloperToolsAvailability": 1
 }
 JSON
 
-# --- Relay de OpenCode Browse dentro del contenedor (2026-11-28; antes era el servicio solverius/browse-relay) ---
-# - `browse serve`: relay en 127.0.0.1:19988 (solo local; el enlace con la extensión no sale del contenedor).
-# - supergateway :18000/mcp: un único endpoint Streamable HTTP que agrega los tres MCP, con clave SUPERGATEWAY_API_KEY:
-#   `browse mcp` (herramientas sin prefijo: `browser` de Bifrost), browser-admin (`browser_*`: perfiles y emparejamiento)
-#   y chrome-devtools sobre CDP 127.0.0.1:9222 (prefijo `devtools_`). Configuración en /etc/supergateway/servers.json.
-# - browse-profiles: al arrancar reabre los perfiles de agente emparejados.
-# Estado del relay (token, claves de emparejamiento) en /config/browse (volumen). CDP 9222/9223 no cambia.
 COPY --from=browse /usr/local/bin/node /usr/local/bin/node
 COPY --from=browse /usr/local/lib/node_modules/supergateway /usr/local/lib/node_modules/supergateway
 COPY --from=browse /usr/local/lib/node_modules/chrome-devtools-mcp /usr/local/lib/node_modules/chrome-devtools-mcp
@@ -120,28 +73,93 @@ mkdir -p "$XDG_CONFIG_HOME" "$XDG_DATA_HOME" "$XDG_STATE_HOME" "$XDG_CACHE_HOME"
 exec "$@"
 EOF
 
-COPY --chmod=755 <<'EOF' /custom-cont-init.d/20-browse-dirs
-#!/bin/sh
-mkdir -p /config/browse
-chown -R abc:abc /config/browse
+# --- El escritorio, apagado hasta que browser-power lo pida ---
+# Sale del conjunto que s6 arranca (con svc-app-exit, que depende de él); sigue definido, así que `s6-rc -u` lo enciende.
+# Su `run` original pasa a run.selkies, y el nuevo cierra Chromium antes de dejarlo morir.
+RUN cd /etc/s6-overlay/s6-rc.d && rm user/contents.d/svc-selkies user/contents.d/svc-app-exit && mv svc-selkies/run /usr/local/bin/run-selkies
+COPY --chmod=755 <<'EOF' /etc/s6-overlay/s6-rc.d/svc-selkies/run
+#!/usr/bin/with-contenv bash
+# Un socket de la sesión anterior haría que Chromium y Selkies no se encuentren (pantalla negra).
+rm -f /config/.XDG/wayland-*
+/usr/local/bin/run-selkies &
+selkies=$!
+killer=
+stop() {
+  trap '' TERM
+  s6-setuidgid abc node /usr/local/lib/browser-admin/close-chromium.mjs
+  kill -TERM "$selkies"
+  (sleep 10; kill -KILL "$selkies") 2>/dev/null &
+  killer=$!
+}
+trap stop TERM
+while kill -0 "$selkies" 2>/dev/null; do wait "$selkies"; done
+[ -z "$killer" ] || kill "$killer" 2>/dev/null
+exit 0
 EOF
 
+# Lo que Selkies lanza al empezar la sesión: Chromium con el perfil que pidió browser-power.
+COPY --chmod=755 <<'EOF' /usr/local/bin/chromium-session
+#!/bin/bash
+profile="$(cat /run/browser-power/profile 2>/dev/null)"
+# El servicio puede traer en CHROME_CLI opciones de antes: el perfil es el que se pidió, y --remote-allow-origins dejaría a
+# las webs hablar con el CDP.
+flags="$(printf '%s' "$CHROME_CLI" | sed -E 's/--(profile-directory|remote-allow-origins)=[^ ]*//g')"
+exec /usr/bin/wrapped-chromium $flags --profile-directory="${profile:-Default}" "$@"
+EOF
+
+# Clic derecho en el escritorio: volver a abrir Chromium (con CDP) o una terminal.
+COPY <<'EOF' /defaults/menu_wayland.xml
+<?xml version="1.0" encoding="utf-8"?>
+<openbox_menu xmlns="http://openbox.org/3.4/menu">
+<menu id="root-menu" label="MENU">
+<item label="Chromium" icon="/usr/share/icons/hicolor/48x48/apps/chromium.png"><action name="Execute"><command>/usr/local/bin/chromium-session</command></action></item>
+<item label="Terminal" icon="/usr/share/icons/hicolor/48x48/apps/foot.png"><action name="Execute"><command>/usr/bin/foot</command></action></item>
+</menu>
+</openbox_menu>
+EOF
+
+COPY --chmod=755 <<'EOF' /custom-cont-init.d/10-browser
+#!/bin/sh
+# Singleton* lleva el nombre del contenedor anterior y Chromium rechazaría el perfil ("en uso en otro equipo").
+rm -f /config/.config/chromium/Singleton*
+# Sockets Wayland de un arranque anterior y ficheros de escritorio de imágenes viejas, que viven en el volumen.
+rm -f /config/.XDG/wayland-* /config/.config/labwc/menu.xml /config/.config/labwc/menu.xml.bak
+mkdir -p /config/.config/labwc /config/browse
+printf '#!/bin/bash\nexec /usr/local/bin/chromium-session\n' > /config/.config/labwc/autostart
+chown -R abc:abc /config/.config/labwc /config/browse
+# Órdenes de encendido: solo abc.
+install -d -o abc -g abc -m 700 /run/browser-power
+EOF
+
+# --- Servicios siempre en marcha ---
+COPY --chmod=755 <<'EOF' /custom-services.d/browser-power
+#!/usr/bin/with-contenv sh
+exec s6-setuidgid abc /usr/local/bin/browse-env node /usr/local/lib/browser-admin/power.mjs
+EOF
+
+# El relay escucha en 127.0.0.1:19988. Con BROWSE_RELAY_REMOTE=true también en la red interna de Docker, para emparejar
+# navegadores de fuera; ese enlace no va cifrado, así que tienen que llegar por un túnel (wstunnel, WireGuard).
 COPY --chmod=755 <<'EOF' /custom-services.d/browse-relay
 #!/usr/bin/with-contenv sh
+host=127.0.0.1
+[ "$BROWSE_RELAY_REMOTE" = "true" ] && host=0.0.0.0
+# `browse set hostname` no vale aquí: arranca otro relay, que pelea con este por el puerto.
+s6-setuidgid abc /usr/local/bin/browse-env sh -c '
+  file="$XDG_CONFIG_HOME/browse/config.json"; mkdir -p "${file%/*}"
+  new="$(jq --arg h "$1" ".hostname = \$h" "$file" 2>/dev/null)"
+  printf "%s\n" "${new:-{\"hostname\": \"$1\"\}}" > "$file"' sh "$host"
 exec s6-setuidgid abc /usr/local/bin/browse-env browse serve
 EOF
 
+# supergateway :18000/mcp: un único endpoint Streamable HTTP, con clave SUPERGATEWAY_API_KEY, que agrega `browse mcp`
+# (sin prefijo), browser-admin (`browser_*`) y chrome-devtools (`devtools_`). Ver config/supergateway.json.
 COPY --chmod=755 <<'EOF' /custom-services.d/mcp-gateway
 #!/usr/bin/with-contenv sh
 sleep 3
 exec s6-setuidgid abc /usr/local/bin/browse-env supergateway --config /etc/supergateway/servers.json
 EOF
 
-COPY --chmod=755 <<'EOF' /custom-services.d/browse-profiles
-#!/usr/bin/with-contenv sh
-# Una vez por arranque: reabre los perfiles de agente emparejados (Chromium solo abre el principal).
-s6-setuidgid abc /usr/local/bin/browse-env node /usr/local/lib/browser-admin/server.mjs --open-all
-exec sleep infinity
-EOF
-
 COPY --chmod=755 src/browser-admin.mjs /usr/local/lib/browser-admin/server.mjs
+COPY --chmod=755 src/power.mjs src/close-chromium.mjs /usr/local/lib/browser-admin/
+
+EXPOSE 3000 9223 18000
