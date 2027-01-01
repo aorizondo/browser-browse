@@ -93,7 +93,8 @@ stop() {
 }
 trap stop TERM
 while kill -0 "$selkies" 2>/dev/null; do wait "$selkies"; done
-[ -z "$killer" ] || kill "$killer" 2>/dev/null
+# Con KILL: el vigilante hereda que se ignore TERM.
+[ -z "$killer" ] || kill -KILL "$killer" 2>/dev/null
 exit 0
 EOF
 

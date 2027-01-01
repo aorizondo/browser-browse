@@ -166,8 +166,9 @@ const turnOn = (dir = "Default") =>
       await backupBeforeUpgrade()
       writeFileSync(`${RUN_DIR}/profile`, dir)
       const change = await s6("s6-rc", "-t", "40000", "-u", "change", "svc-selkies")
-      for (const end = Date.now() + 60_000; !(await cdpUp()); await sleep(150))
-        if (Date.now() > end) throw new Error(`Chromium no arrancó en 60 s (s6-rc ${change.code}) ${change.err.trim().slice(-300)}`)
+      // El primer arranque tras un cambio de versión migra los perfiles: cortarlo a medias sería peor que esperar.
+      for (const end = Date.now() + 180_000; !(await cdpUp()); await sleep(150))
+        if (Date.now() > end) throw new Error(`Chromium no arrancó en 3 min (s6-rc ${change.code}) ${change.err.trim().slice(-300)}`)
       phase = "on"
       lastError = ""
       lastActivity = Date.now()
@@ -268,7 +269,7 @@ const forward = (request, response, port, headers, onDown) => {
   request.pipe(upstream)
 }
 
-const refuse = (socket, line, extra = "") => socket.end(`HTTP/1.1 ${line}\r\n${extra}connection: close\r\ncontent-length: 0\r\n\r\n`)
+const refuse = (socket, line, extra = "") => socket.end(`HTTP/1.1 ${line}\r\n${extra}connection: close\r\ncontent-length: 0\r\n\r\n`, () => socket.destroy())
 /**
  * Pasa un WebSocket. Solo se convierte en tubo cuando el otro lado dice 101: antes, Traefik podría reutilizar la conexión
  * para peticiones de otros, que llegarían sin pasar por la contraseña.
