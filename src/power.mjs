@@ -86,8 +86,19 @@ const agentTabs = async () => {
 }
 const inUse = (tab, ms) => Boolean(tab.busy || tab.handoff || Date.now() - Number(new Date(tab.lastUsed ?? Date.now())) < ms)
 
+/** Lo que de verdad ocupan los procesos: la cifra de Docker y Easypanel suma la caché de disco. */
+const memoryMB = () => {
+  for (const [file, line] of [["/sys/fs/cgroup/memory.stat", /^anon (\d+)$/m], ["/sys/fs/cgroup/memory/memory.stat", /^total_rss (\d+)$/m]]) {
+    try {
+      const found = line.exec(readFileSync(file, "utf8"))
+      if (found) return Math.round(found[1] / 1048576)
+    } catch {}
+  }
+}
+
 const status = async () => ({
   state: phase,
+  memoryMB: memoryMB(),
   viewers: viewers.size,
   cdpClients: cdpClients.size,
   idleMinutes: phase === "on" ? Math.floor((Date.now() - lastActivity) / 60_000) : undefined,

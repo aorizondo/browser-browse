@@ -37,7 +37,7 @@ Llegan por el mismo `/mcp`, junto a las de `browse` (sin prefijo) y las de `chro
 |---|---|
 | `browser_power_on {profiles?}` | Enciende y espera a que los perfiles se conecten al relay. |
 | `browser_power_off {force?}` | Apaga, si nadie lo usa. |
-| `browser_power_status` | Encendido o no, personas conectadas y minutos sin uso. |
+| `browser_power_status` | Encendido o no, personas conectadas, minutos sin uso y memoria real (la de Easypanel suma la caché de disco). |
 | `browser_profile_add {name}` | Crea el perfil `agent-<name>`, espera a que se instale la extensión, le pone el nombre y lo empareja. Cookies y storage aislados. |
 | `browser_profile_pair {name}` | Vuelve a emparejar un perfil existente (`Default` = el principal). |
 | `browser_profile_open {name}` | Abre un perfil más y espera a que se conecte. |

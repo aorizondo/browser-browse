@@ -67,21 +67,21 @@ async function powerOn(names) {
   const missing = wanted.filter((_, i) => dirs[i] !== "Default" && !hasProfile(dirs[i]))
   if (missing.length)
     throw new Error(`No existe el perfil ${missing.join(", ")}. Hay: ${listProfiles().map((p) => p.dir.replace(/^agent-/, "")).join(", ")}. Créalo con browser_profile_add`)
-  const before = (await relayBrowsers()).filter((b) => b.connected).length
   const fresh = await ensureOn(dirs[0])
   for (const dir of fresh ? dirs.slice(1) : dirs) openInProfile(dir, "about:blank")
-  // Encendido de cero se espera a todos; si ya lo estaba, algunos podían estar conectados.
-  const target = fresh ? wanted.length : Math.max(before, 1)
+  // Un perfil de agente se conecta con su nombre; el principal, con uno que no es de ninguno de ellos.
+  const agents = new Set(listProfiles().map((p) => p.dir).filter((dir) => dir.startsWith("agent-")))
+  const isHere = (dir) => connected.some((b) => (dir === "Default" ? !agents.has(`agent-${slug(b.name)}`) : [b.name, b.id].some((n) => `agent-${slug(n)}` === dir)))
   let connected = []
   for (let i = 0; i < 40; i++) {
     connected = (await relayBrowsers()).filter((b) => b.connected)
-    if (connected.length >= target) break
+    if (dirs.every(isHere)) break
     await sleep(500)
   }
   return {
     ...(await power("GET", "/status")),
     browsers: connected.map((b) => b.id),
-    ...(connected.length < target ? { note: "Algún perfil no se conectó al relay: si nunca se emparejó, usa browser_profile_pair" } : {}),
+    ...(dirs.every(isHere) ? {} : { note: `Sin conectar al relay: ${wanted.filter((_, i) => !isHere(dirs[i])).join(", ")}. Si nunca se emparejó, usa browser_profile_pair` }),
   }
 }
 
@@ -438,7 +438,7 @@ const TOOLS = [
   },
   {
     name: "browser_power_status",
-    description: "Dice si el navegador está encendido, si hay personas conectadas y cuánto lleva sin uso.",
+    description: "Dice si el navegador está encendido, si hay personas conectadas, cuánto lleva sin uso y la memoria que ocupa el contenedor (sin contar la caché de disco).",
     inputSchema: { type: "object", properties: {} },
   },
   {

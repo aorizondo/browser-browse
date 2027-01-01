@@ -100,7 +100,7 @@ try {
   assert.match(mcp.instructions, /browser_signal_start/)
   assert.equal((await mcp.call("browser_power_status")).state, "off")
   assert.equal(inside("pgrep -c 'chromium|selkies' || true"), "0")
-  console.log(`memoria apagado, con una sesión de MCP: ${memory()}`)
+  console.log(`memoria apagado, con una sesión de MCP: ${memory()}; procesos: ${(await mcp.call("browser_power_status")).memoryMB} MB`)
   assert.equal((await fetch("http://127.0.0.1:18000/mcp", { method: "POST" })).status, 401)
   assert.equal((await fetch("http://127.0.0.1:9223/json/version")).status, 503)
   await assert.rejects(mcp.call("devtools_list_pages"))
@@ -157,7 +157,7 @@ try {
   await until("el marco sigue tras navegar", framed, 10)
   assert.equal((await mcp.call("browser_signal_stop", { tab })).on, false)
   assert.equal(await framed(), false)
-  console.log(`memoria encendido, con una página: ${memory()}`)
+  console.log(`memoria encendido, con una página: ${memory()}; procesos: ${(await mcp.call("browser_power_status")).memoryMB} MB`)
 
   step("no se apaga con una pestaña en uso; cerrada, sí, y guarda las cookies")
   await assert.rejects(mcp.call("browser_power_off"), /pestañas de agentes en uso/)
@@ -187,6 +187,11 @@ try {
   await until("los dos perfiles", async () => (await mcp.call("browser_profiles_list")).connected.filter((browser) => browser.connected).length === 2)
   assert.equal(both.profileDirectory, "Default")
   await assert.rejects(mcp.call("browser_power_on", { profiles: ["nadie"] }), /No existe el perfil/)
+  // Con el navegador ya encendido también espera al perfil que se añade.
+  await mcp.call("browser_power_off", { force: true })
+  await mcp.call("browser_power_on")
+  const added = await mcp.call("browser_power_on", { profiles: ["Otro"] })
+  assert.ok(added.browsers.some((id) => id.toLowerCase() === "otro") && !added.note, JSON.stringify(added))
 
   step("un Chromium colgado no impide apagar")
   inside("pkill -STOP chromium")
